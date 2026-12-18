@@ -1,6 +1,7 @@
 # docker run -itd --ipc=host --gpus=all --env="NVIDIA_DRIVER_CAPABILITIES=all" --net host --privileged \
 #   -e DISPLAY=unix${DISPLAY} -e NVIDIA_VISIBLE_DEVICES=0 -v /tmp/.X11-unix:/tmp/.X11-unix \
-#   -v $(pwd)/config:/root/octomap/config \
+#   -v $(pwd)/src/octomap_bringup:/root/ros2_ws/src/octomap_bringup -v $(pwd)/tools:/root/ros2_ws/tools -v $(pwd)/results:/root/ros2_ws/results \
+#   -v /home/student/Documents/Research/実験データ:/root/data:ro \
 #   --name octomap octomap_maehara:latest
 # と同じ設定（localization の docker-compose.yml と同じ）
 name: octomap_maehara
@@ -21,8 +22,14 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=all
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix
-      # launch・パラメータ・RViz の設定はホストの config/ を使う（ホストで直せば、起動し直すだけで反映される）
-      - ./config:/root/octomap/config
+      # 起動用のパッケージ（launch・設定・RViz）はホストのものを使う。イメージでは同じ場所のものを --symlink-install でビルドしてあるので、
+      # ホストで直せば起動し直すだけで反映される（ファイルを足したときは、コンテナで colcon build --symlink-install し直す）
+      - ./src/octomap_bringup:/root/ros2_ws/src/octomap_bringup
+      # 測る道具（octomap_bench.sh・octomap_measure.py）と、その結果（1 回ごとのフォルダ。git に入れない）
+      - ./tools:/root/ros2_ws/tools
+      - ./results:/root/ros2_ws/results
+      # 実験データ（rosbag。nvblox と同じ）。読み取り専用
+      - /home/student/Documents/Research/実験データ:/root/data:ro
     deploy:
       resources:
         reservations:

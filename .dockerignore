@@ -1,4 +1,3 @@
-# ビルドに要らない（config/ は docker-compose.yml で割り当てる）
-config/
+# ビルドに要らない
 dev_log*
 .git

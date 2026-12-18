@@ -1,4 +1,6 @@
 __pycache__/
+# 測った結果（tools/octomap_bench.sh の 1 回ごとのフォルダ）
+results/
 # 地図・点群・録画・動画（大きいので git に入れない）
 *.bt
 *.ot
