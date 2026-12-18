@@ -102,3 +102,111 @@ RViz の画面全体（走行後）：
   - README がイメージに写るので、イメージを作り直してコンテナを入れ替えた（`docker compose build` → `up -d --force-recreate`）。
 - 結果：コンテナの `/root/octomap/README.md` がホストと一致。作り直した後も、octomap_server・rviz2 のソケットは全部 127.0.0.1 の UDP（TCP なし）、
   239.255.0.1 にはどのインタフェースも参加していない。`glxinfo -B` の renderer は NVIDIA GeForce RTX 5080。
+
+## 2026-12-17
+
+### 5. 起動用のパッケージ `octomap_bringup` を `ros2_ws/src` の下に作る（ユーザー指示）
+
+- 目的：nvblox で決めた方針（パッケージ直下に launch/・config/・rviz/、yaml は共通と場所ごとの差分に分ける）に合わせる。
+  はじめ `/root/ros2_ws/` の直下に launch/・config/・rviz/ を置いたが、ROS 2 の普通の形（ワークスペースの直下は src/・build/・install/・log/）に合わせて
+  `src/` の下のパッケージにするよう指示があり、直した。nvblox の今の main（2b69ae5）は `config/` の下に launch と yaml を置く形で、合わせたのは yaml の分け方
+  （共通 + `sites/<場所>.yaml` を重ねる）。
+- やったこと：
+  - `git mv` で launch・RViz・yaml を `src/octomap_bringup/{launch,config,rviz}` に移し、`package.xml`・`CMakeLists.txt`（ament_cmake。3 つを share に入れる）を足した。
+    `config/param/gazebo/params.yaml` → `config/octomap.yaml`（共通。3 つのノードの全項目、場所で変わる 2 項目は既定の値）と
+    `config/sites/gazebo.yaml`（差分：3 つのノードの `use_sim_time: true`、`base_frame_id: base_footprint`）。launch は共通 → 場所の順に yaml を渡す（後の値が上書きする）。
+  - launch は share から設定を読む（`get_package_share_directory`）。引数 `env` を `site` に変えた（nvblox と同じ名前）。
+    起動は `ros2 launch octomap_bringup octomap.launch.py site:=gazebo`、コマンドは `octomap [場所] [rviz]`・`octomap_params [場所]`。
+  - Dockerfile：パッケージを `/root/ros2_ws/src/octomap_bringup` に入れて `colcon build --symlink-install`、`.bashrc` で `install/setup.bash` を読む。
+    colcon（`python3-colcon-common-extensions`）は ROS のパッケージとは別の層で入れた（その層は変えず、ROS のパッケージは `:apt` と同じ版のまま。octomap_server 2.3.1-1jammy.20261110）。
+  - compose：ホストの `src/octomap_bringup` を同じ場所に割り当てる。share のファイルは src へのファイルごとのシンボリックリンクなので、直せば起動し直すだけで反映される。
+    ファイルを足したときは `colcon build --symlink-install` が要る（`octomap <場所>` は share で場所を確かめ、無ければそう表示する）。
+  - 作り直す前のイメージを `octomap_maehara:apt` のタグで残した（2026-11-17 のもの。2 の案 1 と比べるため）。
+- 結果：
+  - 変更前（`octomap_maehara:apt`、古い構成、`env:=gazebo throttle:=true`）と変更後（`site:=gazebo throttle:=true`）で、`ros2 param dump` した
+    octomap_server・cloud_throttle の全項目が同じ（`diff` で差なし）。確かめは ROS_DOMAIN_ID 13 で行った。
+  - `octomap gazebo true` で octomap_server・rviz2 が起動し、rviz2 の `use_sim_time` は true、`base_frame_id` は base_footprint。
+  - 使い捨てのコンテナで `sites/` に yaml を足すと、`colcon build` の前は「no site」、後は使える。
+
+### 6. 案 1（liboctomap を OpenMP 付きでビルド）が効くかを調べる（ユーザー指示。作る前に止めた）
+
+- 目的：liboctomap 1.9.x を `OCTOMAP_OMP=ON` でソースからビルドし、octomap_server もそれに合わせてビルドし直せば、点群の挿入が速くなるかを確かめる。
+- やったこと：イメージの中の octomap_server と、同じ版のソース（octomap_server 2.3.1：ros2-gbp/octomap_mapping-release の `release/humble/octomap_server/2.3.1-1`、
+  octomap 1.9.7：OctoMap/octomap の `v1.9.7`）を読んだ。
+- 結果：**このままでは速くならない**。
+  - liboctomap の OpenMP は `OccupancyOcTreeBase.hxx` の `computeUpdate`（`#pragma omp parallel for`、点ごとに光線を並列に計算）と `insertPointCloudRays` の中だけにある。
+    `computeRayKeys`・`updateNode` には無い。
+  - octomap_server 2.3.1 の `insertScan`（`src/octomap_server.cpp` の 498〜581 行）は `computeUpdate`・`insertPointCloud` を呼ばず、自分のループで点ごとに
+    `computeRayKeys` → `KeySet` に入れ、最後に `updateNode` する（ROS 1 版と同じ作り）。1 スレッドで、OpenMP の入った関数を通らない。
+  - 木の処理はテンプレート（`.hxx`）なので octomap_server の中にコンパイルされる：`liboctomap_server.so` が liboctomap から使う関数は 11 個だけで
+    （`OcTree::OcTree`・`OcTreeNode::addValue`・`Pointcloud` など）、光線の計算は入っていない。
+  - 速くするには octomap_server の `insertScan` を変える（OpenMP で点のループを分ける、または `computeUpdate` を呼ぶ形にする）必要がある。
+  - 0.05 m で間に合わない分には地図の配信（約 0.23 s/回、項目 3）もあり、挿入をいくら速くしてもこれだけで 10 Hz（0.1 s）を超える。
+
+### 7. 案 A（octomap_server の `insertScan` を OpenMP で並列にする）を bag で apt 版と比べる（ユーザー指示。ブランチ `omp-insertscan` に残した）
+
+- 目的：6 の結果から、octomap_server の `insertScan` の点のループを OpenMP で分ければ挿入が速くなるかを、nvblox と同じ実機の bag で、
+  3 と同じ指標（地図の更新／点群、遅れ、CPU、大きさ、処理時間）で apt 版と比べる。
+- やったこと：
+  - パッチ `patches/octomap_server_omp.patch`（OctoMap/octomap_mapping のタグ 2.3.1 に当てる）：点ごとの光線の計算（`computeRayKeys`）を `#pragma omp for` で分け、
+    スレッドごとの `KeySet` と更新範囲を最後にまとめる。`updateNode` と prune は 1 スレッドのまま。Dockerfile で取ってきて当て、`/root/ros2_ws` で
+    `RelWithDebInfo` でビルドした（`liboctomap_server.so` が libgomp につながることを確かめた）。apt 版は `/opt/ros/humble` に残る。
+  - bag：`実験データ/10号館通路1周/rosbag2_2026_12_01-14_50_53` を `/root/data` に読み取り専用で割り当て、先頭から 150 s を 1 倍速で流した
+    （`/velodyne_points` 約 20 Hz・1 通 約 1.2 万点、`/tf`・`/tf_static`、`/initial_map`。`--clock 100`）。場所の設定 `sites/bldg10_bag.yaml`
+    （`use_sim_time: true`、`base_frame_id: base_link`）。通信は共有メモリも使う設定（nvblox の `fastdds_localhost_shm.xml` を複製）で、
+    nvblox が同じ bag を domain 10 で流していたので domain 12 にした。
+  - 測る道具を `tools/` に入れた：`octomap_bench.sh`（launch・測るノード・bag を起動して止める。1 回ごとに `results/<日時>_<条件>/`）と
+    `octomap_measure.py`（点群・地図を直列化したまま受けて header.stamp と大きさを読み、CPU を `/proc` から 1 s ごとに読み、DEBUG ログの挿入・配信の時間を集める）。
+    数えるのは最初の点群から 30 s 以降（bag の最初の約 19 s は TF が遅れて記録されている。nvblox の dev_log 15）。launch に `resolution:=` を足した。
+  - どちらの octomap_server が動いたかは、プロセスの `/proc/<pid>/maps` の `liboctomap_server.so` のパスで確かめた。
+    はじめ apt 版を選んでも、`.bashrc` で読んだ `install/setup.bash` の環境が残って改造版が動いていた（測る前に気づいて直した）。
+- 結果（RViz あり、`/octomap_full`。PC は Core Ultra 9 285K、24 コア）：
+
+| 解像度 | server | 地図の更新 [Hz]（/点群） | 遅れ 平均・p95 [s] | CPU（octomap_server） | 挿入 + 配信 [s/回] | `/octomap_full` 最後の 1 通 |
+|---|---|---|---|---|---|---|
+| 0.1 m | **apt** | 2.31（0.12） | 0.66・0.96 | 101 % | 0.117 + 0.317 | 29.9 MB |
+| 0.1 m | OMP 1 スレッド | 2.25（0.11） | 0.67・0.99 | 101 % | 0.123 + 0.323 | 29.8 MB |
+| 0.1 m | OMP 8 | 2.31（0.12） | 0.66・0.97 | 116 % | 0.114 + 0.319 | 29.9 MB |
+| 0.1 m | OMP 24 | 2.26（0.11） | 0.67・0.97 | 156 % | 0.120 + 0.323 | 29.8 MB |
+| 0.05 m | **apt** | 0.50（0.03） | 2.23・3.33 | 101 % | 0.572 + 1.429 | 155 MB |
+| 0.05 m | OMP 1 | 0.48（0.02） | 2.33・3.35 | 101 % | 0.621 + 1.411 | 153 MB |
+| 0.05 m | OMP 8 | 0.49（0.02） | 2.26・3.44 | 107 % | 0.547 + 1.409 | 154 MB |
+| 0.05 m | OMP 24 | 0.50（0.03） | 2.23・3.37 | 117 % | 0.557 + 1.432 | 156 MB |
+
+  - **OpenMP にしても挿入は速くならない**（0.1 m で 0.11〜0.12 s、0.05 m で 0.55〜0.62 s。apt 版と差がない）。スレッドを増やすと CPU だけ増える。
+    並列にした光線の計算は重さの元ではなく、1 スレッドのまま残した `KeySet` のまとめ・`updateNode` が効いていると見ている（内訳は測っていない）。
+  - この bag では、**1 回の処理は配信が挿入の約 2.5 倍**。地図が広い（通路 1 周、20 m まで積む）ので `/octomap_full` は 0.1 m でも 30 MB
+    （Gazebo の 3 では 1.1 MB）、0.05 m で 155 MB になり、配信は地図が広がるほど伸びる。0.1 m でも点群の 1 割しか地図に入らない。
+  - 止めるときに octomap_server と rviz2 が SIGSEGV で終わることがある（apt 版でも起きた。改造とは関係ない）。
+  - 効かないので、main からは外して apt 版に戻した。改造版（パッチ・ソースからのビルド・`octomap_bench.sh` の `apt|omp` の切り替え）はブランチ `omp-insertscan` に残した。
+
+![apt 版と OpenMP 版の比較（bag、RViz あり）](dev_log_images/stage7_server.png)
+
+### 8. 地図の配信を範囲だけ・2D にできるか（ユーザー指示）
+
+- 目的：配信が重い（7）ので、配信を指定した範囲だけ、または 2D にできるかを、今の機能でできることと、コードを変える必要があることに分け、配信の時間の減り方を測る。
+- やったこと：octomap_server 2.3.1 の `publishAll`（`src/octomap_server.cpp` 626〜877 行）を読み、7 と同じ bag で、測るノードが購読するトピックだけを変えて測った
+  （OpenMP 24 スレッド・RViz なし。挿入は apt 版と同じなので、配信の時間の比較には効かない）。`bldg10_bag.yaml` で 2D・占有セルの高さを
+  床（map の z ≈ 12.24 m）+ 0.2〜1.0 m（`occupancy_min_z: 12.44`、`occupancy_max_z: 13.24`。nvblox の 2D の ESDF と同じ帯）にした。
+- 今の機能でできること：
+  - **2D**：`/projected_map`（`nav_msgs/OccupancyGrid`）を購読すれば、`occupancy_min_z`〜`occupancy_max_z` の占有セルを床に投影した 2D の地図が出る。
+    `incremental_2D_projection: true` なら更新した範囲だけを投影し直す。
+  - **高さの範囲**：`occupancy_min_z`・`occupancy_max_z` は、2D・占有セルの点群 `/octomap_point_cloud_centers`・マーカーの高さだけを絞る。
+    `/octomap_full`・`/octomap_binary` は絞れない（いつも地図全体）。
+  - `/octomap_binary` は空きを省いた 2 値の地図で、`/octomap_full` より小さい。
+- コードを変える必要があること：
+  - **x・y（ロボットの周りなど）の範囲で絞る**パラメータは無い。範囲の外の葉を飛ばして送るには `publishAll` を変える。
+  - `publishAll` は購読されたトピックに関係なく、毎回地図の葉を全部たどる。配信の時間を大きく減らすには、たどる範囲を絞る（`begin_leafs_bbx` など）変更が要る。
+- 結果：
+
+| 購読するトピック | 配信 [s/回] 0.1 m・0.05 m | 最後の 1 通 0.1 m・0.05 m | 地図の更新／点群 0.1 m・0.05 m | 遅れ 平均 [s] 0.1 m・0.05 m |
+|---|---|---|---|---|
+| `/octomap_full` | 0.313・1.409 | 29.8 MB・157 MB | 0.12・0.03 | 0.66・2.20 |
+| `/octomap_binary` | 0.206・1.011 | 2.05 MB・12.8 MB | 0.16・0.03 | 0.54・1.80 |
+| `/projected_map`（2D） | 0.214・0.993 | 0.70 MB・2.60 MB | 0.16・0.03 | 0.55・1.78 |
+| `/octomap_point_cloud_centers`（高さで絞る） | 0.121・0.607 | 1.22 MB・2.00 MB | 0.22・0.04 | 0.46・1.41 |
+
+  - 2D にすると送る量は 1/40 以下になるが、**配信の時間は 3 割しか減らない**（葉を全部たどる分が残る）。
+  - 高さで絞った占有セルの点群が一番軽い（配信 0.12 s）が、それでも 0.1 m で点群の 2 割しか地図に入らない。
+
+![購読するトピックごとの配信の時間・大きさ（bag、RViz なし）](dev_log_images/stage8_topics.png)

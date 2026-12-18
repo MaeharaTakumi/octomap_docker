@@ -1,0 +1,162 @@
+# octomap_server（OctoMap/octomap_mapping のタグ 2.3.1。apt の ros-humble-octomap-server 2.3.1 と同じソース）に当てるパッチ。
+# Dockerfile が /root/ros2_ws/src/octomap_mapping で git apply する。
+# - insertScan：点ごとの光線の計算（computeRayKeys）を OpenMP のスレッドに分け、スレッドごとの KeySet・更新範囲を最後にまとめる。
+#   木への書き込み（updateNode）と prune は今までどおり 1 スレッド。スレッドの数は環境変数 OMP_NUM_THREADS（既定はコアの数）。
+# - CMakeLists.txt：OpenMP を探し、ライブラリに -fopenmp を付けてリンクする。
+diff --git a/octomap_server/CMakeLists.txt b/octomap_server/CMakeLists.txt
+index ff06141..4df45d4 100644
+--- a/octomap_server/CMakeLists.txt
++++ b/octomap_server/CMakeLists.txt
+@@ -16,6 +16,9 @@ include_directories(${PCL_INCLUDE_DIRS})
+ find_package(ament_cmake_auto REQUIRED)
+ ament_auto_find_build_dependencies()
+ find_package(OCTOMAP REQUIRED)
++# OpenMP：octomap_server.cpp の insertScan で光線の計算を並列にする（この後に作るライブラリすべてに -fopenmp を付けてリンクする）
++find_package(OpenMP REQUIRED)
++link_libraries(OpenMP::OpenMP_CXX)
+ 
+ ament_auto_add_library(octomap_server_static SHARED
+   src/octomap_server_static.cpp
+diff --git a/octomap_server/src/octomap_server.cpp b/octomap_server/src/octomap_server.cpp
+index c335c68..303480b 100644
+--- a/octomap_server/src/octomap_server.cpp
++++ b/octomap_server/src/octomap_server.cpp
+@@ -509,64 +509,91 @@ void OctomapServer::insertScan(
+ 
+   // instead of direct scan insertion, compute update to filter ground:
+   octomap::KeySet free_cells, occupied_cells;
+-  // insert ground points only as free:
+-  for (PCLPointCloud::const_iterator it = ground.begin(); it != ground.end(); ++it) {
+-    octomap::point3d point(it->x, it->y, it->z);
+-    // maxrange check
+-    if ((max_range_ > 0.0) && ((point - sensor_origin).norm() > max_range_) ) {
+-      point = sensor_origin + (point - sensor_origin).normalized() * max_range_;
+-    }
++  // OpenMP：点ごとの光線の計算（computeRayKeys）をスレッドに分ける。各スレッドは自分の KeyRay・KeySet・更新範囲を持ち、
++  // 最後に 1 スレッドずつ全体の KeySet・更新範囲にまとめる。木への書き込み（updateNode）はこの後に 1 スレッドで行う。
++  // 入力：sensor_origin・ground・nonground。出力：free_cells・occupied_cells、update_bbox_min_・update_bbox_max_
++  // 更新範囲の初めの値（センサの位置）。並列の区間では update_bbox_min_・max_ をまとめるときにしか触らない
++  const octomap::OcTreeKey origin_bbox_min = update_bbox_min_;
++  const octomap::OcTreeKey origin_bbox_max = update_bbox_max_;
++  #pragma omp parallel
++  {
++    octomap::KeyRay key_ray;
++    octomap::KeySet thread_free_cells, thread_occupied_cells;
++    octomap::OcTreeKey thread_bbox_min = origin_bbox_min;
++    octomap::OcTreeKey thread_bbox_max = origin_bbox_max;
++
++    // insert ground points only as free:
++    #pragma omp for nowait
++    for (PCLPointCloud::const_iterator it = ground.begin(); it < ground.end(); ++it) {
++      octomap::point3d point(it->x, it->y, it->z);
++      // maxrange check
++      if ((max_range_ > 0.0) && ((point - sensor_origin).norm() > max_range_) ) {
++        point = sensor_origin + (point - sensor_origin).normalized() * max_range_;
++      }
+ 
+-    // only clear space (ground points)
+-    if (octree_->computeRayKeys(sensor_origin, point, key_ray_)) {
+-      free_cells.insert(key_ray_.begin(), key_ray_.end());
+-    }
++      // only clear space (ground points)
++      if (octree_->computeRayKeys(sensor_origin, point, key_ray)) {
++        thread_free_cells.insert(key_ray.begin(), key_ray.end());
++      }
+ 
+-    octomap::OcTreeKey end_key;
+-    if (octree_->coordToKeyChecked(point, end_key)) {
+-      updateMinKey(end_key, update_bbox_min_);
+-      updateMaxKey(end_key, update_bbox_max_);
+-    } else {
+-      RCLCPP_ERROR_STREAM(get_logger(), "Could not generate Key for endpoint " << point);
++      octomap::OcTreeKey end_key;
++      if (octree_->coordToKeyChecked(point, end_key)) {
++        updateMinKey(end_key, thread_bbox_min);
++        updateMaxKey(end_key, thread_bbox_max);
++      } else {
++        RCLCPP_ERROR_STREAM(get_logger(), "Could not generate Key for endpoint " << point);
++      }
+     }
+-  }
+ 
+-  // all other points: free on ray, occupied on endpoint:
+-  for (PCLPointCloud::const_iterator it = nonground.begin(); it != nonground.end(); ++it) {
+-    octomap::point3d point(it->x, it->y, it->z);
+-    // maxrange check
+-    if ((max_range_ < 0.0) || ((point - sensor_origin).norm() <= max_range_) ) {
+-      // free cells
+-      if (octree_->computeRayKeys(sensor_origin, point, key_ray_)) {
+-        free_cells.insert(key_ray_.begin(), key_ray_.end());
+-      }
+-      // occupied endpoint
+-      octomap::OcTreeKey key;
+-      if (octree_->coordToKeyChecked(point, key)) {
+-        occupied_cells.insert(key);
++    // all other points: free on ray, occupied on endpoint:
++    #pragma omp for nowait
++    for (PCLPointCloud::const_iterator it = nonground.begin(); it < nonground.end(); ++it) {
++      octomap::point3d point(it->x, it->y, it->z);
++      // maxrange check
++      if ((max_range_ < 0.0) || ((point - sensor_origin).norm() <= max_range_) ) {
++        // free cells
++        if (octree_->computeRayKeys(sensor_origin, point, key_ray)) {
++          thread_free_cells.insert(key_ray.begin(), key_ray.end());
++        }
++        // occupied endpoint
++        octomap::OcTreeKey key;
++        if (octree_->coordToKeyChecked(point, key)) {
++          thread_occupied_cells.insert(key);
+ 
+-        updateMinKey(key, update_bbox_min_);
+-        updateMaxKey(key, update_bbox_max_);
++          updateMinKey(key, thread_bbox_min);
++          updateMaxKey(key, thread_bbox_max);
+ 
+ #ifdef COLOR_OCTOMAP_SERVER  // NB: Only read and interpret color if it's an occupied node
+-        octree_->averageNodeColor(it->x, it->y, it->z, /*r=*/ it->r, /*g=*/ it->g, /*b=*/ it->b);
++          // 色は木の節に書くので、1 スレッドずつ行う
++          #pragma omp critical(octomap_server_color)
++          octree_->averageNodeColor(it->x, it->y, it->z, /*r=*/ it->r, /*g=*/ it->g, /*b=*/ it->b);
+ #endif
+-      }
+-    } else {  // ray longer than maxrange
+-      octomap::point3d new_end = sensor_origin + (point - sensor_origin).normalized() * max_range_;
+-      if (octree_->computeRayKeys(sensor_origin, new_end, key_ray_)) {
+-        free_cells.insert(key_ray_.begin(), key_ray_.end());
+-
+-        octomap::OcTreeKey end_key;
+-        if (octree_->coordToKeyChecked(new_end, end_key)) {
+-          free_cells.insert(end_key);
+-          updateMinKey(end_key, update_bbox_min_);
+-          updateMaxKey(end_key, update_bbox_max_);
+-        } else {
+-          RCLCPP_ERROR_STREAM(get_logger(), "Could not generate Key for endpoint " << new_end);
++        }
++      } else {  // ray longer than maxrange
++        octomap::point3d new_end = sensor_origin + (point - sensor_origin).normalized() * max_range_;
++        if (octree_->computeRayKeys(sensor_origin, new_end, key_ray)) {
++          thread_free_cells.insert(key_ray.begin(), key_ray.end());
++
++          octomap::OcTreeKey end_key;
++          if (octree_->coordToKeyChecked(new_end, end_key)) {
++            thread_free_cells.insert(end_key);
++            updateMinKey(end_key, thread_bbox_min);
++            updateMaxKey(end_key, thread_bbox_max);
++          } else {
++            RCLCPP_ERROR_STREAM(get_logger(), "Could not generate Key for endpoint " << new_end);
++          }
+         }
+       }
+     }
++
++    // スレッドごとの結果を全体にまとめる
++    #pragma omp critical(octomap_server_merge)
++    {
++      free_cells.insert(thread_free_cells.begin(), thread_free_cells.end());
++      occupied_cells.insert(thread_occupied_cells.begin(), thread_occupied_cells.end());
++      updateMinKey(thread_bbox_min, update_bbox_min_);
++      updateMaxKey(thread_bbox_max, update_bbox_max_);
++    }
+   }
+ 
+   // mark free cells only if not seen occupied in this cloud

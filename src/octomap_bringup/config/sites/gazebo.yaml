@@ -1,0 +1,15 @@
+# 場所 gazebo（Gazebo の 20261002 と自己位置推定の test）。共通の config/octomap.yaml の後に重ね、ここに書いた値で上書きする。
+# 起動：octomap gazebo（ros2 launch /root/ros2_ws/launch/octomap.launch.py site:=gazebo）
+
+octomap_server:
+  ros__parameters:
+    use_sim_time: true                  # Gazebo の /clock に従う
+    base_frame_id: base_footprint       # TF は map → base_footprint（EKF）→ … → velodyne（URDF）
+
+rviz2:
+  ros__parameters:
+    use_sim_time: true
+
+cloud_throttle:
+  ros__parameters:
+    use_sim_time: true
